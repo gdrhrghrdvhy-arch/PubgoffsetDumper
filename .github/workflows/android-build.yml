@@ -224,23 +224,81 @@ jobs:
                   return out.trim()
               }
 
-              fun installDumperIntoGame(ctx: Context, pkg: String): String {
-                  val local = File(ctx.filesDir, "libil2cppdumper.so")
-                  ctx.assets.open("libil2cppdumper.so").use { i ->
-                      local.outputStream().use { o -> i.copyTo(o) }
-                  }
-                  runSu("cp \"${local.absolutePath}\" /data/local/tmp/libil2cppdumper.so && chmod 755 /data/local/tmp/libil2cppdumper.so")
-                  val uid = runSu("stat -c %u /data/data/$pkg").trim().substringAfterLast("\n").trim()
-                  val gid = runSu("stat -c %g /data/data/$pkg").trim().substringAfterLast("\n").trim()
-                  val dst = "/data/data/$pkg/libil2cppdumper.so"
-                  runSu("cp /data/local/tmp/libil2cppdumper.so $dst")
-                  if (uid.isNotEmpty() && gid.isNotEmpty()) runSu("chown $uid:$gid $dst")
-                  runSu("chmod 755 $dst")
-                  runSu("chcon u:object_r:app_data_file:s0 $dst 2>/dev/null || true")
-                  runSu("setprop wrap.$pkg 'LD_PRELOAD=$dst'")
+              fun unsetWrap(pkg: String): String {
+                  return runSu("setprop wrap.$pkg ''")
+              }
+
+              fun resetWrap(ctx: Context): String {
+                  val det = detect(ctx)
+                  val pkg = det.split("|").getOrNull(1) ?: error("пакет не найден: $det")
+                  val r1 = runSu("setprop wrap.$pkg ''")
+                  val r2 = runSu("rm -f /data/data/$pkg/libil2cppdumper.so")
                   runSu("am force-stop $pkg")
-                  runSu("monkey -p $pkg -c android.intent.category.LAUNCHER 1")
-                  return dst
+                  return "PKG=$pkg\n$r1\n$r2\nwrap теперь: ${runSu("getprop wrap.$pkg")}"
+              }
+
+              /**
+               * Проверяет, грузится ли libil2cppdumper.so вообще.
+               * Возвращает true, если linker смог загрузить библиотеку.
+               */
+              private fun testLoad(path: String): Boolean {
+                  val out = runSu("LD_PRELOAD=$path /system/bin/true; echo CODE=$?")
+                  return out.contains("CODE=0")
+              }
+
+              /**
+               * Внедряет dumper через wrap + LD_PRELOAD.
+               * Бросает исключение, если библиотека не грузится или wrap не сработал.
+               * Гарантированно снимает wrap при ошибке.
+               */
+              fun installDumperIntoGame(ctx: Context, pkg: String): String {
+                  val dst = "/data/data/$pkg/libil2cppdumper.so"
+                  var wrapSet = false
+                  try {
+                      val local = File(ctx.filesDir, "libil2cppdumper.so")
+                      if (!local.exists() || local.length() == 0L) {
+                          ctx.assets.open("libil2cppdumper.so").use { i ->
+                              local.outputStream().use { o -> i.copyTo(o) }
+                          }
+                      }
+                      runSu("cp \"${local.absolutePath}\" /data/local/tmp/libil2cppdumper.so && chmod 755 /data/local/tmp/libil2cppdumper.so")
+
+                      // 1) тест загрузки библиотеки ДО того, как ставим wrap
+                      if (!testLoad("/data/local/tmp/libil2cppdumper.so")) {
+                          throw RuntimeException("libil2cppdumper.so не грузится (не тот ABI / нет зависимости)")
+                      }
+
+                      // 2) копируем в данные игры
+                      val rcp = runSu("cp /data/local/tmp/libil2cppdumper.so $dst && chmod 755 $dst")
+                      if (!rcp.contains("exit=0")) {
+                          throw RuntimeException("не смог скопировать в $dst: $rcp")
+                      }
+                      val uid = runSu("stat -c %u /data/data/$pkg").trim().substringAfterLast("\n").trim()
+                      val gid = runSu("stat -c %g /data/data/$pkg").trim().substringAfterLast("\n").trim()
+                      if (uid.isNotEmpty() && gid.isNotEmpty()) runSu("chown $uid:$gid $dst")
+                      runSu("chcon u:object_r:app_data_file:s0 $dst 2>/dev/null || true")
+
+                      // 3) проверяем, что и в данных игры она грузится
+                      if (!testLoad(dst)) {
+                          throw RuntimeException("библиотека не грузится из $dst")
+                      }
+
+                      // 4) ставим wrap и запускаем игру
+                      val rset = runSu("setprop wrap.$pkg 'LD_PRELOAD=$dst'")
+                      if (!rset.contains("exit=0")) {
+                          throw RuntimeException("setprop wrap не сработал: $rset")
+                      }
+                      wrapSet = true
+                      runSu("am force-stop $pkg")
+                      runSu("monkey -p $pkg -c android.intent.category.LAUNCHER 1")
+                      return dst
+                  } catch (e: Exception) {
+                      if (wrapSet) {
+                          runSu("setprop wrap.$pkg ''")
+                          runSu("am force-stop $pkg")
+                      }
+                      throw e
+                  }
               }
 
               fun waitForDump(ctx: Context, pkg: String, timeoutMs: Long = 180_000): File {
@@ -263,10 +321,6 @@ jobs:
                       Thread.sleep(2000)
                   }
                   error("dump.cs не появился за ${timeoutMs/1000} сек")
-              }
-
-              fun unsetWrap(pkg: String) {
-                  runSu("setprop wrap.$pkg ''")
               }
           }
           EOF
@@ -295,6 +349,7 @@ jobs:
 
                   findViewById<Button>(R.id.btnRoot).setOnClickListener { checkRoot() }
                   findViewById<Button>(R.id.btnInfo).setOnClickListener { doInfo() }
+                  findViewById<Button>(R.id.btnReset).setOnClickListener { doReset() }
                   findViewById<Button>(R.id.btnDumpGame).setOnClickListener { doDumpGame() }
                   findViewById<Button>(R.id.btnClear).setOnClickListener { logView.text = "" }
 
@@ -324,15 +379,25 @@ jobs:
                   }
               }
 
+              private fun doReset() {
+                  ex.execute {
+                      try {
+                          log("Сбрасываю wrap...")
+                          log(Dumper.resetWrap(this))
+                      } catch (e: Exception) { log("ERR: ${e.message}") }
+                  }
+              }
+
               private fun doDumpGame() {
                   ex.execute {
+                      var pkg = ""
                       try {
                           log("1) Определяю игру...")
                           val det = Dumper.detect(this)
                           log(det)
                           val parts = det.split("|")
                           if (parts.size < 2) { log("Не удалось получить пакет"); return@execute }
-                          val pkg = parts[1]
+                          pkg = parts[1]
 
                           log("2) Внедряю libil2cppdumper.so в $pkg (wrap + LD_PRELOAD)...")
                           val dst = Dumper.installDumperIntoGame(this, pkg)
@@ -340,13 +405,17 @@ jobs:
                           log("3) Игра перезапущена, жду dump.cs (до 3 минут)...")
 
                           val dump = Dumper.waitForDump(this, pkg)
-                          Dumper.unsetWrap(pkg)
 
                           log("4) dump.cs получен: ${dump.absolutePath} (${dump.length()} байт)")
                           val preview = dump.bufferedReader().useLines { it.take(40).joinToString("\n") }
                           log("---- начало dump.cs ----\n$preview")
                       } catch (e: Exception) {
                           log("ERR: ${e.message}")
+                      } finally {
+                          if (pkg.isNotEmpty()) {
+                              log("Снимаю wrap для $pkg...")
+                              log(Dumper.unsetWrap(pkg))
+                          }
                       }
                   }
               }
@@ -422,6 +491,11 @@ jobs:
                   android:layout_width="match_parent"
                   android:layout_height="wrap_content"/>
 
+              <Button android:id="@+id/btnReset"
+                  android:text="Сбросить wrap (вернуть игру)"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"/>
+
               <Button android:id="@+id/btnDumpGame"
                   android:text="Дамп dump.cs в игру (Self-Dumper)"
                   android:layout_width="match_parent"
@@ -461,8 +535,8 @@ jobs:
                   applicationId "com.example.pubgdumper"
                   minSdk 24
                   targetSdk 34
-                  versionCode 8
-                  versionName "3.1"
+                  versionCode 9
+                  versionName "3.2"
               }
 
               buildTypes {
