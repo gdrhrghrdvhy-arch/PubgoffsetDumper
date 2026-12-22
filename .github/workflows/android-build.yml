@@ -44,19 +44,20 @@ jobs:
           mkdir -p app/src/main/java/com/example/pubgdumper
           mkdir -p app/src/main/res/layout
           mkdir -p app/src/main/cpp
+          mkdir -p app/src/main/assets
 
-          # переносим .kt из корня (если лежат там)
+          # переносим .kt из корня, если они там
           [ -f Dumper.kt ] && cp Dumper.kt app/src/main/java/com/example/pubgdumper/Dumper.kt
           [ -f MainActivity.kt ] && cp MainActivity.kt app/src/main/java/com/example/pubgdumper/MainActivity.kt
           [ -f Scanner.kt ] && cp Scanner.kt app/src/main/java/com/example/pubgdumper/Scanner.kt
 
-          # ищем scanner.cpp по всему репо и копируем в cpp/
+          # ищем scanner.cpp по репо
           SCANNER=$(find . -name "scanner.cpp" -not -path "./app/build/*" | head -n 1 || true)
           if [ -n "$SCANNER" ]; then
             cp "$SCANNER" app/src/main/cpp/scanner.cpp
           fi
 
-          # если scanner.cpp нет — создаём минимальный рабочий
+          # если scanner.cpp нет — создаём минимальный
           if [ ! -s app/src/main/cpp/scanner.cpp ]; then
             cat > app/src/main/cpp/scanner.cpp <<'EOF'
           #include <jni.h>
@@ -165,14 +166,25 @@ jobs:
           EOF
           fi
 
-          # package в .kt, если нет
+          # правим package в .kt на com.example.pubgdumper
           for f in app/src/main/java/com/example/pubgdumper/*.kt; do
             if [ -f "$f" ]; then
-              if ! head -n 1 "$f" | grep -q "^package "; then
+              if grep -q '^package ' "$f"; then
+                sed -i '0,/^package .*/s//package com.example.pubgdumper/' "$f"
+              else
                 printf 'package com.example.pubgdumper\n\n' | cat - "$f" > "$f.tmp" && mv "$f.tmp" "$f"
               fi
             fi
           done
+
+          # patterns.json
+          if [ -f patterns.json ]; then cp patterns.json app/src/main/assets/patterns.json; fi
+          if [ -f assets/patterns.json ]; then cp assets/patterns.json app/src/main/assets/patterns.json; fi
+          if [ ! -s app/src/main/assets/patterns.json ]; then
+            cat > app/src/main/assets/patterns.json <<'EOF'
+          {"version":1,"patterns":{}}
+          EOF
+          fi
 
           cat > settings.gradle <<'EOF'
           pluginManagement {
@@ -211,7 +223,7 @@ jobs:
               <application
                   android:allowBackup="true"
                   android:label="PubgOffsetDumper"
-                  android:theme="@android:style/Theme.Material.Light">
+                  android:theme="@style/Theme.AppCompat.Light.NoActionBar">
                   <activity android:name=".MainActivity" android:exported="true">
                       <intent-filter>
                           <action android:name="android.intent.action.MAIN"/>
