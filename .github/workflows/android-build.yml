@@ -39,19 +39,29 @@ jobs:
       - name: Prepare project layout
         run: |
           set -e
+
           mkdir -p app/src/main/java/com/example/pubgdumper
           mkdir -p app/src/main/res/layout
           mkdir -p app/src/main/cpp
 
-          # переносим .kt из корня
-          [ -f Dumper.kt ] && cp Dumper.kt app/src/main/java/com/example/pubgdumper/
-          [ -f MainActivity.kt ] && cp MainActivity.kt app/src/main/java/com/example/pubgdumper/
-          [ -f Scanner.kt ] && cp Scanner.kt app/src/main/java/com/example/pubgdumper/
+          # переносим .kt из корня в пакет
+          [ -f Dumper.kt ] && cp Dumper.kt app/src/main/java/com/example/pubgdumper/Dumper.kt
+          [ -f MainActivity.kt ] && cp MainActivity.kt app/src/main/java/com/example/pubgdumper/MainActivity.kt
+          [ -f Scanner.kt ] && cp Scanner.kt app/src/main/java/com/example/pubgdumper/Scanner.kt
 
           # переносим scanner.cpp
-          [ -f assets/scanner.cpp ] && cp assets/scanner.cpp app/src/main/cpp/
+          [ -f assets/scanner.cpp ] && cp assets/scanner.cpp app/src/main/cpp/scanner.cpp
 
-          # корневые gradle-файлы
+          # если .kt без package — добавляем
+          for f in app/src/main/java/com/example/pubgdumper/*.kt; do
+            if [ -f "$f" ]; then
+              if ! head -n 1 "$f" | grep -q "^package "; then
+                printf 'package com.example.pubgdumper\n\n' | cat - "$f" > "$f.tmp" && mv "$f.tmp" "$f"
+              fi
+            fi
+          done
+
+          # корневые gradle файлы
           cat > settings.gradle <<'EOF'
           pluginManagement {
               repositories {
@@ -140,17 +150,17 @@ jobs:
           target_link_libraries(scanner log)
           EOF
 
-      - name: Fix app/build.gradle if missing
+      - name: Write app/build.gradle
         run: |
-          set -e
-          if [ ! -f app/build.gradle ]; then
-            cat > app/build.gradle <<'EOF'
+          cat > app/build.gradle <<'EOF'
           plugins {
               id 'com.android.application'
           }
+
           android {
               namespace 'com.example.pubgdumper'
               compileSdk 34
+
               defaultConfig {
                   applicationId "com.example.pubgdumper"
                   minSdk 24
@@ -158,16 +168,26 @@ jobs:
                   versionCode 1
                   versionName "1.0"
               }
-              externalNativeBuild {
-                  cmake { path "src/main/cpp/CMakeLists.txt" }
+
+              buildTypes {
+                  release {
+                      minifyEnabled false
+                  }
               }
+
+              externalNativeBuild {
+                  cmake {
+                      path "src/main/cpp/CMakeLists.txt"
+                  }
+              }
+
               ndkVersion "26.1.10909125"
           }
+
           dependencies {
               implementation 'androidx.appcompat:appcompat:1.6.1'
           }
           EOF
-          fi
 
       - name: Build debug APK
         run: gradle assembleDebug
