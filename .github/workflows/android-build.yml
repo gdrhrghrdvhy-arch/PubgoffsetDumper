@@ -36,6 +36,139 @@ jobs:
         with:
           gradle-version: 8.7
 
+      - name: Prepare project layout
+        run: |
+          set -e
+          mkdir -p app/src/main/java/com/example/pubgdumper
+          mkdir -p app/src/main/res/layout
+          mkdir -p app/src/main/cpp
+
+          # переносим .kt из корня
+          [ -f Dumper.kt ] && cp Dumper.kt app/src/main/java/com/example/pubgdumper/
+          [ -f MainActivity.kt ] && cp MainActivity.kt app/src/main/java/com/example/pubgdumper/
+          [ -f Scanner.kt ] && cp Scanner.kt app/src/main/java/com/example/pubgdumper/
+
+          # переносим scanner.cpp
+          [ -f assets/scanner.cpp ] && cp assets/scanner.cpp app/src/main/cpp/
+
+          # корневые gradle-файлы
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "PubgoffsetDumper"
+          include ':app'
+          EOF
+
+          cat > build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application' version '8.5.2' apply false
+          }
+          EOF
+
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          EOF
+
+          # манифест
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET"/>
+              <application
+                  android:allowBackup="true"
+                  android:label="PubgOffsetDumper"
+                  android:theme="@android:style/Theme.Material.Light">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          # layout
+          cat > app/src/main/res/layout/activity_main.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:orientation="vertical"
+              android:padding="16dp"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent">
+
+              <EditText android:id="@+id/key"
+                  android:hint="Ключ"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"/>
+
+              <Button android:id="@+id/btnDump"
+                  android:text="Dump offsets"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"/>
+
+              <ScrollView
+                  android:layout_width="match_parent"
+                  android:layout_height="0dp"
+                  android:layout_weight="1">
+                  <TextView android:id="@+id/log"
+                      android:textSize="12sp"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"/>
+              </ScrollView>
+          </LinearLayout>
+          EOF
+
+          # CMakeLists
+          cat > app/src/main/cpp/CMakeLists.txt <<'EOF'
+          cmake_minimum_required(VERSION 3.22)
+          project(scanner)
+          add_library(scanner SHARED scanner.cpp)
+          target_link_libraries(scanner log)
+          EOF
+
+      - name: Fix app/build.gradle if missing
+        run: |
+          set -e
+          if [ ! -f app/build.gradle ]; then
+            cat > app/build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application'
+          }
+          android {
+              namespace 'com.example.pubgdumper'
+              compileSdk 34
+              defaultConfig {
+                  applicationId "com.example.pubgdumper"
+                  minSdk 24
+                  targetSdk 34
+                  versionCode 1
+                  versionName "1.0"
+              }
+              externalNativeBuild {
+                  cmake { path "src/main/cpp/CMakeLists.txt" }
+              }
+              ndkVersion "26.1.10909125"
+          }
+          dependencies {
+              implementation 'androidx.appcompat:appcompat:1.6.1'
+          }
+          EOF
+          fi
+
       - name: Build debug APK
         run: gradle assembleDebug
 
