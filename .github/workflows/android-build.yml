@@ -45,7 +45,7 @@ jobs:
           mkdir -p app/src/main/res/layout
           mkdir -p app/src/main/assets
 
-          # --- root helper (C, без C++ зависимостей) ---
+          # ---------- root helper (C) ----------
           cat > scanner_cli.c <<'EOF'
           #include <stdio.h>
           #include <stdlib.h>
@@ -309,12 +309,12 @@ jobs:
           }
           EOF
 
-          # --- компилируем helper под arm64 ---
+          # ---------- compile helper ----------
           CC=$ANDROID_HOME/ndk/26.1.10909125/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang
-          $CC -O2 -fPIE -pie -Wl,-z,max-page-size=16384 -o app/src/main/assets/dumphelper scanner_cli.c
+          $CC -O2 -fPIE -pie -o app/src/main/assets/dumphelper scanner_cli.c
           chmod 755 app/src/main/assets/dumphelper
 
-          # --- Dumper.kt ---
+          # ---------- Dumper.kt ----------
           cat > app/src/main/java/com/example/pubgdumper/Dumper.kt <<'EOF'
           package com.example.pubgdumper
 
@@ -396,7 +396,7 @@ jobs:
           }
           EOF
 
-          # --- MainActivity.kt ---
+          # ---------- MainActivity.kt ----------
           cat > app/src/main/java/com/example/pubgdumper/MainActivity.kt <<'EOF'
           package com.example.pubgdumper
 
@@ -520,7 +520,7 @@ jobs:
           }
           EOF
 
-          # --- gradle ---
+          # ---------- gradle ----------
           cat > settings.gradle <<'EOF'
           pluginManagement {
               repositories {
@@ -543,12 +543,14 @@ jobs:
           cat > build.gradle <<'EOF'
           plugins {
               id 'com.android.application' version '8.5.2' apply false
+              id 'org.jetbrains.kotlin.android' version '1.9.24' apply false
           }
           EOF
 
           cat > gradle.properties <<'EOF'
           org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
           android.useAndroidX=true
+          kotlin.code.style=official
           EOF
 
           cat > app/src/main/AndroidManifest.xml <<'EOF'
@@ -670,6 +672,7 @@ jobs:
           cat > app/build.gradle <<'EOF'
           plugins {
               id 'com.android.application'
+              id 'org.jetbrains.kotlin.android'
           }
 
           android {
@@ -680,14 +683,23 @@ jobs:
                   applicationId "com.example.pubgdumper"
                   minSdk 24
                   targetSdk 34
-                  versionCode 5
-                  versionName "2.0"
+                  versionCode 6
+                  versionName "2.1"
               }
 
               buildTypes {
                   release {
                       minifyEnabled false
                   }
+              }
+
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+
+              kotlinOptions {
+                  jvmTarget = '17'
               }
           }
 
