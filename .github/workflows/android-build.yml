@@ -54,80 +54,6 @@ jobs:
           #include <unistd.h>
           #include <fcntl.h>
           #include <dirent.h>
-          #include <time.h>
-
-          #define MAX_PATTERN 512
-          #define MAX_HITS 64
-
-          static int parse_pattern(const char* str, uint8_t* out, size_t* out_len) {
-              size_t len = 0;
-              const char* p = str;
-              while (*p) {
-                  while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
-                  if (!*p) break;
-                  if (p[0] == '?' && p[1] == '?') {
-                      if (len >= MAX_PATTERN) return 0;
-                      out[len++] = 0xFF;
-                      p += 2;
-                  } else {
-                      char hex[3];
-                      hex[0] = p[0]; hex[1] = p[1]; hex[2] = 0;
-                      char* endptr = NULL;
-                      long v = strtol(hex, &endptr, 16);
-                      if (endptr == hex) return 0;
-                      if (len >= MAX_PATTERN) return 0;
-                      out[len++] = (uint8_t)v;
-                      p += 2;
-                  }
-              }
-              *out_len = len;
-              return len > 0;
-          }
-
-          static int match_pat(const uint8_t* mem, const uint8_t* pat, size_t pat_len) {
-              for (size_t i = 0; i < pat_len; i++) {
-                  if (pat[i] != 0xFF && mem[i] != pat[i]) return 0;
-              }
-              return 1;
-          }
-
-          static int scan_range(int pid, uintptr_t base, uintptr_t end, const uint8_t* pat, size_t pat_len, uintptr_t* hits, int max_hits) {
-              char memPath[64];
-              snprintf(memPath, sizeof(memPath), "/proc/%d/mem", pid);
-              int fd = open(memPath, O_RDONLY);
-              if (fd < 0) return 0;
-
-              const size_t CHUNK = 1 << 20;
-              uint8_t* buf = (uint8_t*)malloc(CHUNK + pat_len);
-              uint8_t* prev_tail = (uint8_t*)malloc(pat_len);
-              if (!buf || !prev_tail) { free(buf); free(prev_tail); close(fd); return 0; }
-              size_t prev_len = 0;
-              int hit_count = 0;
-              uintptr_t addr = base;
-
-              while (addr < end && hit_count < max_hits) {
-                  size_t to_read = (end - addr < CHUNK) ? (size_t)(end - addr) : CHUNK;
-                  if (prev_len) memcpy(buf, prev_tail, prev_len);
-                  ssize_t n = pread(fd, buf + prev_len, to_read, addr);
-                  if (n <= 0) break;
-                  size_t total = prev_len + (size_t)n;
-                  if (total >= pat_len) {
-                      for (size_t i = 0; i + pat_len <= total; i++) {
-                          if (match_pat(buf + i, pat, pat_len)) {
-                              hits[hit_count++] = addr - prev_len + i;
-                              if (hit_count >= max_hits) break;
-                          }
-                      }
-                  }
-                  prev_len = (total < pat_len) ? total : pat_len - 1;
-                  memcpy(prev_tail, buf + total - prev_len, prev_len);
-                  addr += (uintptr_t)n;
-              }
-              free(buf);
-              free(prev_tail);
-              close(fd);
-              return hit_count;
-          }
 
           static void get_cmdline(int pid, char* buf, size_t size) {
               char path[64];
@@ -140,20 +66,10 @@ jobs:
               buf[n] = 0;
           }
 
-          typedef struct {
-              int pid;
-              char pkg[256];
-              char lib[64];
-              uintptr_t base;
-              uintptr_t end;
-          } Found;
-
-          static int detect_game(Found* out) {
+          int main(int argc, char** argv) {
               DIR* d = opendir("/proc");
-              if (!d) return 0;
+              if (!d) return 1;
               struct dirent* e;
-              Found candidates[32];
-              int cand_count = 0;
               int self = getpid();
               while ((e = readdir(d))) {
                   if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
@@ -166,21 +82,15 @@ jobs:
                   char line[512];
                   while (fgets(line, sizeof(line), f)) {
                       if (strstr(line, "r-xp") == NULL) continue;
-                      const char* lib = NULL;
-                      if (strstr(line, "libil2cpp.so")) lib = "libil2cpp.so";
-                      else if (strstr(line, "libUE4.so")) lib = "libUE4.so";
-                      if (!lib) continue;
-                      unsigned long s, e2;
-                      if (sscanf(line, "%lx-%lx", &s, &e2) == 2) {
-                          if (e2 - s > (1u << 20)) {
-                              Found fnd;
-                              fnd.pid = pid;
-                              get_cmdline(pid, fnd.pkg, sizeof(fnd.pkg));
-                              strncpy(fnd.lib, lib, sizeof(fnd.lib)-1);
-                              fnd.lib[sizeof(fnd.lib)-1] = 0;
-                              fnd.base = s;
-                              fnd.end = e2;
-                              if (cand_count < 32) candidates[cand_count++] = fnd;
+                      if (strstr(line, "libil2cpp.so") || strstr(line, "libUE4.so")) {
+                          unsigned long s, e2;
+                          if (sscanf(line, "%lx-%lx", &s, &e2) == 2) {
+                              char pkg[256] = {0};
+                              get_cmdline(pid, pkg, sizeof(pkg));
+                              printf("%d|%s|%s|0x%lx|0x%lx\n", pid, pkg,
+                                     strstr(line, "libil2cpp.so") ? "libil2cpp.so" : "libUE4.so",
+                                     s, e2);
+                              fclose(f); closedir(d); return 0;
                           }
                       }
                       break;
@@ -188,131 +98,33 @@ jobs:
                   fclose(f);
               }
               closedir(d);
-              if (cand_count == 0) return 0;
-              for (int i = 0; i < cand_count; i++) {
-                  if (strcmp(candidates[i].lib, "libil2cpp.so") == 0) { *out = candidates[i]; return 1; }
-              }
-              *out = candidates[0];
-              return 1;
-          }
-
-          static void write_json_escaped(FILE* f, const char* s) {
-              for (; *s; s++) {
-                  if (*s == '"' || *s == '\\') fputc('\\', f);
-                  fputc(*s, f);
-              }
-          }
-
-          int main(int argc, char** argv) {
-              if (argc < 2) { printf("usage: dumphelper <detect|auto|scanauto>\n"); return 1; }
-              const char* mode = argv[1];
-              if (strcmp(mode, "detect") == 0) {
-                  Found f;
-                  if (!detect_game(&f)) { printf("NOTFOUND\n"); return 2; }
-                  printf("%d|%s|%s|0x%lx|0x%lx\n", f.pid, f.pkg, f.lib, (unsigned long)f.base, (unsigned long)f.end);
-                  return 0;
-              }
-              if (strcmp(mode, "auto") == 0) {
-                  if (argc < 4) { printf("usage: auto <outfile> <patterns>\n"); return 1; }
-                  const char* outfile = argv[2];
-                  const char* patfile = argv[3];
-                  Found f;
-                  if (!detect_game(&f)) { fprintf(stderr, "NOTFOUND\n"); return 2; }
-                  FILE* pf = fopen(patfile, "r");
-                  if (!pf) { fprintf(stderr, "cannot open patterns\n"); return 3; }
-                  FILE* of = fopen(outfile, "w");
-                  if (!of) { fclose(pf); fprintf(stderr, "cannot open out\n"); return 4; }
-                  time_t now = time(NULL);
-                  struct tm tmv;
-                  localtime_r(&now, &tmv);
-                  char tbuf[64];
-                  strftime(tbuf, sizeof(tbuf), "%Y-%m-%d %H:%M:%S", &tmv);
-                  fprintf(of, "{\n");
-                  fprintf(of, "  \"package\": \"");
-                  write_json_escaped(of, f.pkg);
-                  fprintf(of, "\",\n");
-                  fprintf(of, "  \"pid\": %d,\n", f.pid);
-                  fprintf(of, "  \"lib\": \"%s\",\n", f.lib);
-                  fprintf(of, "  \"base\": \"0x%lx\",\n", (unsigned long)f.base);
-                  fprintf(of, "  \"end\": \"0x%lx\",\n", (unsigned long)f.end);
-                  fprintf(of, "  \"size\": %lu,\n", (unsigned long)(f.end - f.base));
-                  fprintf(of, "  \"timestamp\": \"%s\",\n", tbuf);
-                  fprintf(of, "  \"offsets\": {\n");
-                  int first = 1;
-                  char line[512];
-                  uint8_t pat[MAX_PATTERN];
-                  while (fgets(line, sizeof(line), pf)) {
-                      char* nl = strchr(line, '\n'); if (nl) *nl = 0;
-                      char* cr = strchr(line, '\r'); if (cr) *cr = 0;
-                      if (line[0] == 0 || line[0] == '#') continue;
-                      char* eq = strchr(line, '=');
-                      if (!eq) continue;
-                      *eq = 0;
-                      const char* name = line;
-                      const char* patstr = eq + 1;
-                      size_t pat_len = 0;
-                      if (!parse_pattern(patstr, pat, &pat_len)) continue;
-                      uintptr_t hits[MAX_HITS];
-                      int hc = scan_range(f.pid, f.base, f.end, pat, pat_len, hits, MAX_HITS);
-                      if (!first) fprintf(of, ",\n");
-                      first = 0;
-                      fprintf(of, "    \"");
-                      write_json_escaped(of, name);
-                      fprintf(of, "\": ");
-                      if (hc > 0) {
-                          unsigned long off = (unsigned long)(hits[0] - f.base);
-                          fprintf(of, "\"0x%lx\"", off);
-                      } else {
-                          fprintf(of, "null");
-                      }
-                  }
-                  fprintf(of, "\n  }\n}\n");
-                  fclose(of);
-                  fclose(pf);
-                  printf("OK %d\n", f.pid);
-                  return 0;
-              }
-              if (strcmp(mode, "scanauto") == 0) {
-                  if (argc < 4) { printf("usage: scanauto <outfile> <pattern>\n"); return 1; }
-                  const char* outfile = argv[2];
-                  const char* patstr = argv[3];
-                  Found f;
-                  if (!detect_game(&f)) { fprintf(stderr, "NOTFOUND\n"); return 2; }
-                  uint8_t pat[MAX_PATTERN];
-                  size_t pat_len = 0;
-                  if (!parse_pattern(patstr, pat, &pat_len)) { fprintf(stderr, "bad pattern\n"); return 3; }
-                  uintptr_t hits[MAX_HITS];
-                  int hc = scan_range(f.pid, f.base, f.end, pat, pat_len, hits, MAX_HITS);
-                  FILE* of = fopen(outfile, "w");
-                  if (!of) return 4;
-                  fprintf(of, "{\n");
-                  fprintf(of, "  \"package\": \"");
-                  write_json_escaped(of, f.pkg);
-                  fprintf(of, "\",\n");
-                  fprintf(of, "  \"pid\": %d,\n", f.pid);
-                  fprintf(of, "  \"lib\": \"%s\",\n", f.lib);
-                  fprintf(of, "  \"base\": \"0x%lx\",\n", (unsigned long)f.base);
-                  fprintf(of, "  \"pattern\": \"");
-                  write_json_escaped(of, patstr);
-                  fprintf(of, "\",\n");
-                  fprintf(of, "  \"hits\": [\n");
-                  for (int i = 0; i < hc; i++) {
-                      if (i) fprintf(of, ",\n");
-                      fprintf(of, "    {\"address\": \"0x%lx\", \"offset\": \"0x%lx\"}", (unsigned long)hits[i], (unsigned long)(hits[i] - f.base));
-                  }
-                  fprintf(of, "\n  ]\n}\n");
-                  fclose(of);
-                  printf("OK %d\n", hc);
-                  return 0;
-              }
-              return 1;
+              printf("NOTFOUND\n");
+              return 2;
           }
           EOF
 
-          # ---------- compile helper ----------
           CC=$ANDROID_HOME/ndk/26.1.10909125/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang
           $CC -O2 -fPIE -pie -o app/src/main/assets/dumphelper scanner_cli.c
           chmod 755 app/src/main/assets/dumphelper
+
+          # ---------- build libil2cppdumper.so ----------
+          git clone --depth 1 https://github.com/muhammadrizwan87/il2cppdumper.git /tmp/dumper_src || true
+          if [ -d /tmp/dumper_src ]; then
+            cd /tmp/dumper_src
+            git submodule update --init --recursive || true
+            NDK=$ANDROID_HOME/ndk/26.1.10909125
+            set +e
+            $NDK/ndk-build NDK_PROJECT_PATH=. APP_BUILD_SCRIPT=./jni/Android.mk NDK_APPLICATION_MK=./jni/Application.mk -j4
+            set -e
+            SO=$(find /tmp/dumper_src -name "libil2cppdumper.so" | head -n 1)
+            if [ -n "$SO" ]; then
+              cp "$SO" "$GITHUB_WORKSPACE/app/src/main/assets/libil2cppdumper.so"
+              echo "libil2cppdumper.so: $SO"
+            else
+              echo "WARN: libil2cppdumper.so not built"
+            fi
+            cd "$GITHUB_WORKSPACE"
+          fi
 
           # ---------- Dumper.kt ----------
           cat > app/src/main/java/com/example/pubgdumper/Dumper.kt <<'EOF'
@@ -322,13 +134,7 @@ jobs:
           import java.io.File
 
           object Dumper {
-              private val BUILTIN_PATTERNS = linkedMapOf(
-                  "view_matrix" to "F3 0F 10 ?? ?? ?? ?? ?? F3 0F 10 ?? ?? ?? ?? ??",
-                  "player_ptr"  to "48 8B ?? ?? 48 8B ?? ?? 48 85 ??",
-                  "weapon_ptr"  to "48 8B ?? ?? 48 8B ?? ?? 48 85 ?? ?? ?? ?? ?? 74 ??"
-              )
-
-              private fun runSu(cmd: String): String {
+              fun runSu(cmd: String): String {
                   return try {
                       val p = ProcessBuilder("su", "-c", cmd).redirectErrorStream(true).start()
                       val out = p.inputStream.bufferedReader().readText()
@@ -352,46 +158,53 @@ jobs:
               fun detect(ctx: Context): String {
                   ensureHelper(ctx)
                   val out = runSu("/data/local/tmp/dumphelper detect")
-                  if (out.contains("NOTFOUND") || out.isBlank()) error("Игра не найдена (libil2cpp.so/libUE4.so)")
+                  if (out.contains("NOTFOUND") || out.isBlank()) error("Игра не найдена")
                   return out.trim()
               }
 
-              private fun writePatternsFile(ctx: Context): File {
-                  val f = File(ctx.filesDir, "patterns.txt")
-                  val ext = File(ctx.getExternalFilesDir(null) ?: ctx.filesDir, "patterns.txt")
-                  if (ext.exists()) {
-                      ext.copyTo(f, overwrite = true)
-                      return f
+              fun installDumperIntoGame(ctx: Context, pkg: String): String {
+                  val local = File(ctx.filesDir, "libil2cppdumper.so")
+                  ctx.assets.open("libil2cppdumper.so").use { i ->
+                      local.outputStream().use { o -> i.copyTo(o) }
                   }
-                  val sb = StringBuilder()
-                  for ((k, v) in BUILTIN_PATTERNS) sb.append(k).append("=").append(v).append("\n")
-                  f.writeText(sb.toString())
-                  return f
+                  runSu("cp \"${local.absolutePath}\" /data/local/tmp/libil2cppdumper.so && chmod 755 /data/local/tmp/libil2cppdumper.so")
+                  val uid = runSu("stat -c %u /data/data/$pkg").trim()
+                  val gid = runSu("stat -c %g /data/data/$pkg").trim()
+                  val dst = "/data/data/$pkg/libil2cppdumper.so"
+                  runSu("cp /data/local/tmp/libil2cppdumper.so $dst")
+                  if (uid.isNotEmpty() && gid.isNotEmpty()) runSu("chown $uid:$gid $dst")
+                  runSu("chmod 755 $dst")
+                  runSu("chcon u:object_r:app_data_file:s0 $dst 2>/dev/null || true")
+                  runSu("setprop wrap.$pkg 'LD_PRELOAD=$dst'")
+                  runSu("am force-stop $pkg")
+                  runSu("monkey -p $pkg -c android.intent.category.LAUNCHER 1")
+                  return dst
               }
 
-              fun autoDump(ctx: Context, fileName: String): String {
-                  ensureHelper(ctx)
-                  val patFile = writePatternsFile(ctx)
-                  val outFile = File(ctx.filesDir, "auto_out.json")
-                  if (outFile.exists()) outFile.delete()
-                  val out = runSu("/data/local/tmp/dumphelper auto \"${outFile.absolutePath}\" \"${patFile.absolutePath}\"")
-                  if (!outFile.exists()) error("Нет результата: $out")
-                  val text = outFile.readText()
-                  val extDir = ctx.getExternalFilesDir(null) ?: ctx.filesDir
-                  File(extDir, fileName.ifBlank { "offsets.json" }).writeText(text)
-                  return text
+              fun waitForDump(ctx: Context, pkg: String, timeoutMs: Long = 180_000): File {
+                  val out = File(ctx.getExternalFilesDir(null) ?: ctx.filesDir, "dump.cs")
+                  if (out.exists()) out.delete()
+                  val candidates = listOf(
+                      "/sdcard/il2cpp_dump/dump.cs",
+                      "/storage/emulated/0/il2cpp_dump/dump.cs",
+                      "/sdcard/Android/data/$pkg/files/il2cpp_dump/dump.cs",
+                      "/storage/emulated/0/Android/data/$pkg/files/il2cpp_dump/dump.cs",
+                      "/data/data/$pkg/files/il2cpp_dump/dump.cs",
+                      "/data/data/$pkg/files/dump.cs"
+                  )
+                  val start = System.currentTimeMillis()
+                  while (System.currentTimeMillis() - start < timeoutMs) {
+                      for (c in candidates) {
+                          runSu("cp \"$c\" \"${out.absolutePath}\" 2>/dev/null")
+                          if (out.exists() && out.length() > 1000) return out
+                      }
+                      Thread.sleep(2000)
+                  }
+                  error("dump.cs не появился за ${timeoutMs/1000} сек")
               }
 
-              fun scanPattern(ctx: Context, pattern: String): String {
-                  ensureHelper(ctx)
-                  val outFile = File(ctx.filesDir, "scan_out.json")
-                  if (outFile.exists()) outFile.delete()
-                  val out = runSu("/data/local/tmp/dumphelper scanauto \"${outFile.absolutePath}\" \"$pattern\"")
-                  if (!outFile.exists()) error("Нет результата: $out")
-                  val text = outFile.readText()
-                  val extDir = ctx.getExternalFilesDir(null) ?: ctx.filesDir
-                  File(extDir, "scan.json").writeText(text)
-                  return text
+              fun unsetWrap(pkg: String) {
+                  runSu("setprop wrap.$pkg ''")
               }
           }
           EOF
@@ -402,8 +215,6 @@ jobs:
 
           import android.os.Bundle
           import android.widget.Button
-          import android.widget.CheckBox
-          import android.widget.EditText
           import android.widget.TextView
           import androidx.appcompat.app.AppCompatActivity
           import java.io.File
@@ -414,107 +225,56 @@ jobs:
           class MainActivity : AppCompatActivity() {
               private val ex = Executors.newSingleThreadExecutor()
               private lateinit var logView: TextView
-              private lateinit var fileNameInput: EditText
-              private lateinit var patternInput: EditText
-              private lateinit var saveLogsCheck: CheckBox
 
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
                   setContentView(R.layout.activity_main)
 
                   logView = findViewById(R.id.log)
-                  fileNameInput = findViewById(R.id.fileNameInput)
-                  patternInput = findViewById(R.id.patternInput)
-                  saveLogsCheck = findViewById(R.id.saveLogsCheck)
 
                   findViewById<Button>(R.id.btnInfo).setOnClickListener { doInfo() }
-                  findViewById<Button>(R.id.btnAuto).setOnClickListener { doAuto() }
-                  findViewById<Button>(R.id.btnSearch).setOnClickListener { doSearch() }
-                  findViewById<Button>(R.id.btnShowLogs).setOnClickListener { showLogs() }
-                  findViewById<Button>(R.id.btnClearLogs).setOnClickListener { clearLogs() }
-                  findViewById<Button>(R.id.btnSaveLogs).setOnClickListener { saveLogs() }
-              }
-
-              private fun logDir(): File {
-                  val d = getExternalFilesDir(null) ?: filesDir
-                  d.mkdirs()
-                  return d
+                  findViewById<Button>(R.id.btnDumpGame).setOnClickListener { doDumpGame() }
+                  findViewById<Button>(R.id.btnClear).setOnClickListener { logView.text = "" }
               }
 
               private fun log(msg: String) {
                   val line = "[${SimpleDateFormat("HH:mm:ss").format(Date())}] $msg"
                   runOnUiThread { logView.append("$line\n") }
-                  if (saveLogsCheck.isChecked) {
-                      ex.execute {
-                          try { File(logDir(), "app.log").appendText(line + "\n") } catch (_: Exception) {}
-                      }
-                  }
               }
 
               private fun doInfo() {
                   ex.execute {
                       try {
-                          log("Определяю игру...")
-                          log("Игра: ${Dumper.detect(this)}")
+                          log("Ищу игру...")
+                          log("Результат: ${Dumper.detect(this)}")
                       } catch (e: Exception) { log("ERR: ${e.message}") }
                   }
               }
 
-              private fun doAuto() {
+              private fun doDumpGame() {
                   ex.execute {
                       try {
-                          val fileName = fileNameInput.text.toString().ifBlank { "offsets.json" }
-                          log("Авто поиск (сам находит игру и библиотеку)...")
-                          val res = Dumper.autoDump(this, fileName)
-                          log("OK:\n$res")
-                          log("Сохранено: ${File(logDir(), fileName).absolutePath}")
-                      } catch (e: Exception) { log("ERR: ${e.message}") }
-                  }
-              }
+                          log("1) Определяю игру...")
+                          val det = Dumper.detect(this)
+                          log(det)
+                          val parts = det.split("|")
+                          if (parts.size < 2) { log("Не удалось получить пакет"); return@execute }
+                          val pkg = parts[1]
 
-              private fun doSearch() {
-                  ex.execute {
-                      try {
-                          val pattern = patternInput.text.toString().trim()
-                          if (pattern.isEmpty()) { log("Введи паттерн"); return@execute }
-                          log("Поиск по паттерну...")
-                          val res = Dumper.scanPattern(this, pattern)
-                          log("OK:\n$res")
-                      } catch (e: Exception) { log("ERR: ${e.message}") }
-                  }
-              }
+                          log("2) Внедряю libil2cppdumper.so в $pkg (wrap + LD_PRELOAD)...")
+                          val dst = Dumper.installDumperIntoGame(this, pkg)
+                          log("Скопировано: $dst")
+                          log("3) Игра перезапущена, жду dump.cs (до 3 минут)...")
 
-              private fun showLogs() {
-                  ex.execute {
-                      try {
-                          val f = File(logDir(), "app.log")
-                          val text = if (f.exists()) f.readText() else "app.log пуст"
-                          runOnUiThread { logView.text = text }
-                      } catch (e: Exception) { log("ERR: ${e.message}") }
-                  }
-              }
+                          val dump = Dumper.waitForDump(this, pkg)
+                          Dumper.unsetWrap(pkg)
 
-              private fun clearLogs() {
-                  ex.execute {
-                      try {
-                          val f = File(logDir(), "app.log")
-                          if (f.exists()) f.delete()
-                          runOnUiThread { logView.text = "" }
-                          log("Логи очищены")
-                      } catch (e: Exception) { log("ERR: ${e.message}") }
-                  }
-              }
-
-              private fun saveLogs() {
-                  ex.execute {
-                      try {
-                          val src = File(logDir(), "app.log")
-                          if (!src.exists()) { log("app.log нет"); return@execute }
-                          val name = fileNameInput.text.toString().ifBlank { "app.log" }
-                          val dst = File(logDir(), if (name.endsWith(".log")) name else "$name.log")
-                          src.copyTo(dst, overwrite = true)
-                          log("Лог сохранён: ${dst.absolutePath}")
-                      } catch (e: Exception) { log("ERR: ${e.message}") }
+                          log("4) dump.cs получен: ${dump.absolutePath} (${dump.length()} байт)")
+                          val preview = dump.bufferedReader().useLines { it.take(40).joinToString("\n") }
+                          log("---- начало dump.cs ----\n$preview")
+                      } catch (e: Exception) {
+                          log("ERR: ${e.message}")
+                      }
                   }
               }
           }
@@ -559,7 +319,7 @@ jobs:
               <uses-permission android:name="android.permission.INTERNET"/>
               <application
                   android:allowBackup="true"
-                  android:label="PubgOffsetDumper"
+                  android:label="OffsetDumper"
                   android:theme="@style/Theme.AppCompat.Light.NoActionBar">
                   <activity android:name=".MainActivity" android:exported="true">
                       <intent-filter>
@@ -579,78 +339,18 @@ jobs:
               android:layout_width="match_parent"
               android:layout_height="match_parent">
 
-              <EditText android:id="@+id/patternInput"
-                  android:hint="Паттерн (48 8B ?? ?? 89 50 10)"
+              <Button android:id="@+id/btnInfo"
+                  android:text="Инфо игры"
                   android:layout_width="match_parent"
                   android:layout_height="wrap_content"/>
 
-              <LinearLayout
-                  android:orientation="horizontal"
-                  android:layout_width="match_parent"
-                  android:layout_height="wrap_content">
-
-                  <Button android:id="@+id/btnInfo"
-                      android:text="Инфо игры"
-                      android:layout_weight="1"
-                      android:layout_width="0dp"
-                      android:layout_height="wrap_content"/>
-
-                  <Button android:id="@+id/btnAuto"
-                      android:text="Авто поиск"
-                      android:layout_weight="1"
-                      android:layout_width="0dp"
-                      android:layout_height="wrap_content"/>
-              </LinearLayout>
-
-              <Button android:id="@+id/btnSearch"
-                  android:text="Поиск по паттерну"
+              <Button android:id="@+id/btnDumpGame"
+                  android:text="Дамп dump.cs в игру (Self-Dumper)"
                   android:layout_width="match_parent"
                   android:layout_height="wrap_content"/>
 
-              <LinearLayout
-                  android:orientation="horizontal"
-                  android:layout_width="match_parent"
-                  android:layout_height="wrap_content">
-
-                  <Button android:id="@+id/btnShowLogs"
-                      android:text="Логи"
-                      android:layout_weight="1"
-                      android:layout_width="0dp"
-                      android:layout_height="wrap_content"/>
-
-                  <Button android:id="@+id/btnClearLogs"
-                      android:text="Очистить"
-                      android:layout_weight="1"
-                      android:layout_width="0dp"
-                      android:layout_height="wrap_content"/>
-
-                  <Button android:id="@+id/btnSaveLogs"
-                      android:text="Сохранить лог"
-                      android:layout_weight="1"
-                      android:layout_width="0dp"
-                      android:layout_height="wrap_content"/>
-              </LinearLayout>
-
-              <LinearLayout
-                  android:orientation="horizontal"
-                  android:layout_width="match_parent"
-                  android:layout_height="wrap_content">
-
-                  <TextView
-                      android:text="Файл:"
-                      android:layout_width="wrap_content"
-                      android:layout_height="wrap_content"/>
-
-                  <EditText android:id="@+id/fileNameInput"
-                      android:text="offsets.json"
-                      android:layout_weight="1"
-                      android:layout_width="0dp"
-                      android:layout_height="wrap_content"/>
-              </LinearLayout>
-
-              <CheckBox android:id="@+id/saveLogsCheck"
-                  android:text="Писать логи в файл"
-                  android:checked="true"
+              <Button android:id="@+id/btnClear"
+                  android:text="Очистить лог"
                   android:layout_width="match_parent"
                   android:layout_height="wrap_content"/>
 
@@ -683,14 +383,12 @@ jobs:
                   applicationId "com.example.pubgdumper"
                   minSdk 24
                   targetSdk 34
-                  versionCode 6
-                  versionName "2.1"
+                  versionCode 7
+                  versionName "3.0"
               }
 
               buildTypes {
-                  release {
-                      minifyEnabled false
-                  }
+                  release { minifyEnabled false }
               }
 
               compileOptions {
@@ -698,9 +396,7 @@ jobs:
                   targetCompatibility JavaVersion.VERSION_17
               }
 
-              kotlinOptions {
-                  jvmTarget = '17'
-              }
+              kotlinOptions { jvmTarget = '17' }
           }
 
           dependencies {
