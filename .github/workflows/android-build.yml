@@ -43,7 +43,7 @@ jobs:
           rm -rf app/src/main/java/com/example/pubgdumper
           mkdir -p app/src/main/java/com/example/pubgdumper
           mkdir -p app/src/main/res/layout
-          mkdir -p app/src/main/assets
+          mkdir -p app/src/main/assets/dumper_libs
 
           # ---------- root helper (C) ----------
           cat > scanner_cli.c <<'EOF'
@@ -164,22 +164,40 @@ jobs:
           $CC -O2 -fPIE -pie -o app/src/main/assets/dumphelper scanner_cli.c
           chmod 755 app/src/main/assets/dumphelper
 
-          # ---------- libil2cppdumper.so ----------
+          # ---------- сборка libil2cppdumper.so ----------
+          rm -rf /tmp/dumper_src
           git clone --depth 1 https://github.com/muhammadrizwan87/il2cppdumper.git /tmp/dumper_src || true
           if [ -d /tmp/dumper_src ]; then
             cd /tmp/dumper_src
             git submodule update --init --recursive || true
             NDK=$ANDROID_HOME/ndk/26.1.10909125
+            AMK=$(find . -name Android.mk | head -n 1 || true)
+            echo "Android.mk: $AMK"
             set +e
-            $NDK/ndk-build NDK_PROJECT_PATH=. APP_BUILD_SCRIPT=./jni/Android.mk NDK_APPLICATION_MK=./jni/Application.mk -j4
+            $NDK/ndk-build NDK_PROJECT_PATH=. APP_BUILD_SCRIPT="$AMK" \
+              APP_STL=c++_static APP_PLATFORM=android-24 -j4
             set -e
-            SO=$(find /tmp/dumper_src -name "libil2cppdumper.so" | head -n 1)
-            if [ -n "$SO" ]; then
-              cp "$SO" "$GITHUB_WORKSPACE/app/src/main/assets/libil2cppdumper.so"
-              echo "libil2cppdumper.so: $SO"
-            else
-              echo "WARN: libil2cppdumper.so not built"
+
+            if [ -d libs/arm64-v8a ]; then
+              cp libs/arm64-v8a/*.so "$GITHUB_WORKSPACE/app/src/main/assets/dumper_libs/" || true
             fi
+            if [ -d obj/local/arm64-v8a ]; then
+              cp obj/local/arm64-v8a/*.so "$GITHUB_WORKSPACE/app/src/main/assets/dumper_libs/" 2>/dev/null || true
+            fi
+
+            # libc++_shared на всякий случай
+            CXXSHARED=$(find $NDK -path "*aarch64-linux-android*libc++_shared.so" | head -n 1 || true)
+            if [ -n "$CXXSHARED" ]; then
+              cp "$CXXSHARED" "$GITHUB_WORKSPACE/app/src/main/assets/dumper_libs/" || true
+            fi
+
+            ls -la "$GITHUB_WORKSPACE/app/src/main/assets/dumper_libs/" || true
+            for f in "$GITHUB_WORKSPACE/app/src/main/assets/dumper_libs/"*.so; do
+              [ -f "$f" ] || continue
+              echo "== $f"
+              readelf -d "$f" | grep NEEDED || true
+            done
+
             cd "$GITHUB_WORKSPACE"
           fi
 
@@ -228,70 +246,70 @@ jobs:
                   return runSu("setprop wrap.$pkg ''")
               }
 
-              fun resetWrap(ctx: Context): String {
-                  val det = detect(ctx)
-                  val pkg = det.split("|").getOrNull(1) ?: error("пакет не найден: $det")
-                  val r1 = runSu("setprop wrap.$pkg ''")
-                  val r2 = runSu("rm -f /data/data/$pkg/libil2cppdumper.so")
-                  runSu("am force-stop $pkg")
-                  return "PKG=$pkg\n$r1\n$r2\nwrap теперь: ${runSu("getprop wrap.$pkg")}"
+              fun resetWrapByPkg(pkg: String): String {
+                  val sb = StringBuilder()
+                  sb.append("setprop: ${runSu("setprop wrap.$pkg ''")}\n")
+                  val files = listOf("libil2cppdumper.so", "libc++_shared.so", "libdobby.so")
+                  for (f in files) {
+                      sb.append("rm $f: ${runSu("rm -f /data/data/$pkg/$f")}\n")
+                  }
+                  sb.append("force-stop: ${runSu("am force-stop $pkg")}\n")
+                  sb.append("wrap now: ${runSu("getprop wrap.$pkg")}")
+                  return sb.toString()
               }
 
-              /**
-               * Проверяет, грузится ли libil2cppdumper.so вообще.
-               * Возвращает true, если linker смог загрузить библиотеку.
-               */
-              private fun testLoad(path: String): Boolean {
-                  val out = runSu("LD_PRELOAD=$path /system/bin/true; echo CODE=$?")
+              private fun copyDumperLibs(ctx: Context, pkg: String): List<String> {
+                  val files = ctx.assets.list("dumper_libs") ?: emptyArray()
+                  val dstDir = "/data/data/$pkg"
+                  val uid = runSu("stat -c %u $dstDir").trim().substringAfterLast("\n").trim()
+                  val gid = runSu("stat -c %g $dstDir").trim().substringAfterLast("\n").trim()
+                  val copied = mutableListOf<String>()
+
+                  for (f in files) {
+                      val local = File(ctx.filesDir, f)
+                      ctx.assets.open("dumper_libs/$f").use { i ->
+                          local.outputStream().use { o -> i.copyTo(o) }
+                      }
+                      val dst = "$dstDir/$f"
+                      val r = runSu("cp \"${local.absolutePath}\" \"$dst\" && chmod 755 \"$dst\"")
+                      if (!r.contains("exit=0")) throw RuntimeException("cp $f failed: $r")
+                      if (uid.isNotEmpty() && gid.isNotEmpty()) runSu("chown $uid:$gid \"$dst\"")
+                      runSu("chcon u:object_r:app_data_file:s0 \"$dst\" 2>/dev/null || true")
+                      copied.add(dst)
+                  }
+                  return copied
+              }
+
+              private fun testLoad(dir: String, main: String): Boolean {
+                  val out = runSu("LD_LIBRARY_PATH=$dir LD_PRELOAD=$main /system/bin/true; echo CODE=$?")
                   return out.contains("CODE=0")
               }
 
-              /**
-               * Внедряет dumper через wrap + LD_PRELOAD.
-               * Бросает исключение, если библиотека не грузится или wrap не сработал.
-               * Гарантированно снимает wrap при ошибке.
-               */
               fun installDumperIntoGame(ctx: Context, pkg: String): String {
-                  val dst = "/data/data/$pkg/libil2cppdumper.so"
+                  val dir = "/data/data/$pkg"
                   var wrapSet = false
                   try {
-                      val local = File(ctx.filesDir, "libil2cppdumper.so")
-                      if (!local.exists() || local.length() == 0L) {
-                          ctx.assets.open("libil2cppdumper.so").use { i ->
-                              local.outputStream().use { o -> i.copyTo(o) }
-                          }
-                      }
-                      runSu("cp \"${local.absolutePath}\" /data/local/tmp/libil2cppdumper.so && chmod 755 /data/local/tmp/libil2cppdumper.so")
-
-                      // 1) тест загрузки библиотеки ДО того, как ставим wrap
-                      if (!testLoad("/data/local/tmp/libil2cppdumper.so")) {
-                          throw RuntimeException("libil2cppdumper.so не грузится (не тот ABI / нет зависимости)")
+                      // чистим старые
+                      for (f in listOf("libil2cppdumper.so", "libc++_shared.so", "libdobby.so")) {
+                          runSu("rm -f $dir/$f")
                       }
 
-                      // 2) копируем в данные игры
-                      val rcp = runSu("cp /data/local/tmp/libil2cppdumper.so $dst && chmod 755 $dst")
-                      if (!rcp.contains("exit=0")) {
-                          throw RuntimeException("не смог скопировать в $dst: $rcp")
-                      }
-                      val uid = runSu("stat -c %u /data/data/$pkg").trim().substringAfterLast("\n").trim()
-                      val gid = runSu("stat -c %g /data/data/$pkg").trim().substringAfterLast("\n").trim()
-                      if (uid.isNotEmpty() && gid.isNotEmpty()) runSu("chown $uid:$gid $dst")
-                      runSu("chcon u:object_r:app_data_file:s0 $dst 2>/dev/null || true")
+                      val copied = copyDumperLibs(ctx, pkg)
+                      val main = "$dir/libil2cppdumper.so"
+                      if (!copied.contains(main)) throw RuntimeException("libil2cppdumper.so не найден в assets/dumper_libs")
 
-                      // 3) проверяем, что и в данных игры она грузится
-                      if (!testLoad(dst)) {
-                          throw RuntimeException("библиотека не грузится из $dst")
+                      if (!testLoad(dir, main)) {
+                          val deps = runSu("readelf -d $main | grep NEEDED")
+                          throw RuntimeException("libil2cppdumper.so не грузится. DEPS:\n$deps")
                       }
 
-                      // 4) ставим wrap и запускаем игру
-                      val rset = runSu("setprop wrap.$pkg 'LD_PRELOAD=$dst'")
-                      if (!rset.contains("exit=0")) {
-                          throw RuntimeException("setprop wrap не сработал: $rset")
-                      }
+                      val valStr = "LD_LIBRARY_PATH=$dir LD_PRELOAD=$main"
+                      val rset = runSu("setprop wrap.$pkg '$valStr'")
+                      if (!rset.contains("exit=0")) throw RuntimeException("setprop wrap не сработал: $rset")
                       wrapSet = true
                       runSu("am force-stop $pkg")
                       runSu("monkey -p $pkg -c android.intent.category.LAUNCHER 1")
-                      return dst
+                      return main
                   } catch (e: Exception) {
                       if (wrapSet) {
                           runSu("setprop wrap.$pkg ''")
@@ -361,6 +379,13 @@ jobs:
                   runOnUiThread { logView.append("$line\n") }
               }
 
+              private fun savePkg(pkg: String) {
+                  getSharedPreferences("cfg", MODE_PRIVATE).edit().putString("pkg", pkg).apply()
+              }
+
+              private fun getSavedPkg(): String =
+                  getSharedPreferences("cfg", MODE_PRIVATE).getString("pkg", "") ?: ""
+
               private fun checkRoot() {
                   ex.execute {
                       try {
@@ -374,7 +399,10 @@ jobs:
                   ex.execute {
                       try {
                           log("Ищу игру...")
-                          log("Результат: ${Dumper.detect(this)}")
+                          val det = Dumper.detect(this)
+                          log("Результат: $det")
+                          val parts = det.split("|")
+                          if (parts.size >= 2) savePkg(parts[1])
                       } catch (e: Exception) { log("ERR: ${e.message}") }
                   }
               }
@@ -383,7 +411,18 @@ jobs:
                   ex.execute {
                       try {
                           log("Сбрасываю wrap...")
-                          log(Dumper.resetWrap(this))
+                          var pkg = ""
+                          try {
+                              val det = Dumper.detect(this)
+                              val parts = det.split("|")
+                              if (parts.size >= 2) pkg = parts[1]
+                          } catch (_: Exception) {}
+                          if (pkg.isEmpty()) pkg = getSavedPkg()
+                          if (pkg.isEmpty()) {
+                              log("Пакет не найден. Запусти игру и нажми Инфо игры.")
+                              return@execute
+                          }
+                          log(Dumper.resetWrapByPkg(pkg))
                       } catch (e: Exception) { log("ERR: ${e.message}") }
                   }
               }
@@ -398,8 +437,9 @@ jobs:
                           val parts = det.split("|")
                           if (parts.size < 2) { log("Не удалось получить пакет"); return@execute }
                           pkg = parts[1]
+                          savePkg(pkg)
 
-                          log("2) Внедряю libil2cppdumper.so в $pkg (wrap + LD_PRELOAD)...")
+                          log("2) Внедряю libil2cppdumper.so в $pkg...")
                           val dst = Dumper.installDumperIntoGame(this, pkg)
                           log("Скопировано: $dst")
                           log("3) Игра перезапущена, жду dump.cs (до 3 минут)...")
@@ -535,8 +575,8 @@ jobs:
                   applicationId "com.example.pubgdumper"
                   minSdk 24
                   targetSdk 34
-                  versionCode 9
-                  versionName "3.2"
+                  versionCode 10
+                  versionName "3.3"
               }
 
               buildTypes {
