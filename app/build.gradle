@@ -1,0 +1,19 @@
+android {
+    namespace 'com.example.pubgdumper'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId "com.example.pubgdumper"
+        minSdk 24
+        targetSdk 34
+        versionCode 1
+        versionName "1.0"
+    }
+
+    externalNativeBuild {
+        cmake {
+            path "src/main/cpp/CMakeLists.txt"
+        }
+    }
+    ndkVersion "26.1.10909125"
+}
