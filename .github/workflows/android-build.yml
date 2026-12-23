@@ -45,7 +45,6 @@ jobs:
           mkdir -p app/src/main/res/layout
           mkdir -p app/src/main/assets/dumper_libs
 
-          # ---------- root helper (C) ----------
           cat > scanner_cli.c <<'EOF'
           #include <stdio.h>
           #include <stdlib.h>
@@ -163,7 +162,8 @@ jobs:
           import java.io.File
 
           object Dumper {
-              const val LIB_DIR = "/data/local/tmp/dumper_libs"
+              // короткий путь — чтобы строка wrap помещалась в 92 байта
+              const val LIB_DIR = "/data/local/tmp/d"
 
               fun runSu(cmd: String): String {
                   return try {
@@ -233,6 +233,10 @@ jobs:
                       val pkg = pkgOut.split("|").getOrNull(1) ?: throw RuntimeException("не понял пакет: $pkgOut")
 
                       val valStr = "LD_LIBRARY_PATH=$LIB_DIR LD_PRELOAD=$main"
+                      if (valStr.toByteArray().size > 90) {
+                          throw RuntimeException("wrap value too long: ${valStr.toByteArray().size} bytes")
+                      }
+
                       val rset = runSu("setprop wrap.$pkg '$valStr'")
                       if (!rset.contains("exit=0")) throw RuntimeException("setprop wrap не сработал: $rset")
                       wrapSet = true
@@ -266,7 +270,9 @@ jobs:
                       "/sdcard/il2cpp_dump/dump.cs",
                       "/storage/emulated/0/il2cpp_dump/dump.cs",
                       "/sdcard/Android/data/$pkg/files/il2cpp_dump/dump.cs",
-                      "/storage/emulated/0/Android/data/$pkg/files/il2cpp_dump/dump.cs"
+                      "/storage/emulated/0/Android/data/$pkg/files/il2cpp_dump/dump.cs",
+                      "/data/data/$pkg/files/il2cpp_dump/dump.cs",
+                      "/data/data/$pkg/files/dump.cs"
                   )
                   val start = System.currentTimeMillis()
                   while (System.currentTimeMillis() - start < timeoutMs) {
@@ -396,7 +402,6 @@ jobs:
           }
           EOF
 
-          # ---------- gradle ----------
           cat > settings.gradle <<'EOF'
           pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
           dependencyResolutionManagement { repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS); repositories { google(); mavenCentral() } }
@@ -469,8 +474,8 @@ jobs:
                   applicationId "com.example.pubgdumper"
                   minSdk 24
                   targetSdk 34
-                  versionCode 13
-                  versionName "3.6"
+                  versionCode 14
+                  versionName "3.7"
               }
               buildTypes { release { minifyEnabled false } }
               compileOptions {
